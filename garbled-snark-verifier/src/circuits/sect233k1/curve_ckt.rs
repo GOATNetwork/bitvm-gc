@@ -185,6 +185,25 @@ pub(crate) fn emit_point_add<T: CircuitTrait>(
     CurvePoint { x: p3_x, s: p3_s, z: p3_z, t: p3_t }
 }
 
+/// Double a point on `sect233k1` in `λ`-projective coordinates `(X, S, Z, T)`:
+/// specializing `emit_point_add(p, p)` reduces 7 multiplications to 3 (`3,951` ANDs).
+pub(crate) fn emit_point_double<T: CircuitTrait>(bld: &mut T, p: &CurvePoint) -> CurvePoint {
+    let x2 = emit_gf_square(bld, &p.x);
+    let s2 = emit_gf_square(bld, &p.s);
+    let z2 = emit_gf_square(bld, &p.z);
+    let t2 = emit_gf_square(bld, &p.t);
+    let d = emit_gf_add(bld, &s2, &t2); // (S + T)^2
+    let f = emit_gf_square(bld, &x2); // X^4
+    let g = emit_gf_square(bld, &z2); // Z^4
+    let p3_x = t2; // d + s2 = T^2
+    let tmp1 = emit_gf_mul(bld, &s2, &g);
+    let tmp2 = emit_gf_mul(bld, &d, &f);
+    let p3_s = emit_gf_add(bld, &tmp1, &tmp2);
+    let p3_z = emit_gf_add(bld, &f, &g);
+    let p3_t = emit_gf_mul(bld, &p3_x, &p3_z);
+    CurvePoint { x: p3_x, s: p3_s, z: p3_z, t: p3_t }
+}
+
 // Negation of (X, S, Z, T) is (X, S + T, Z, T)
 // Ref: https://github.com/blake-pro/c-xs233/blob/c484485fde47c032594368a915c34d2430378458/xsb233.c#L478
 pub(crate) fn emit_neg_point_with_neg_selector<T: CircuitTrait>(
@@ -412,6 +431,63 @@ mod test {
 
         let c_ptadd_val = InnerPointRef { x: c_ptadd_x, s: c_ptadd_s, z: c_ptadd_z, t: c_ptadd_t };
         assert_eq!(c_ptadd_val, ptadd);
+    }
+
+    #[test]
+    fn test_point_double() {
+        let generator = InnerPointRef {
+            x: BigUint::from_str(
+                "13283792768796718556929275469989697816663440403339868882741001477299174",
+            )
+            .unwrap(),
+            s: BigUint::from_str(
+                "6416386389908495168242210184454780244589215014363767030073322872085145",
+            )
+            .unwrap(),
+            z: BigUint::from(1u32),
+            t: BigUint::from_str(
+                "13283792768796718556929275469989697816663440403339868882741001477299174",
+            )
+            .unwrap(),
+        };
+        let id = InnerPointRef {
+            x: BigUint::from(0u32),
+            s: BigUint::from(1u32),
+            z: BigUint::from(1u32),
+            t: BigUint::from(0u32),
+        };
+        let single_mul_and = {
+            let mut b = CircuitAdapter::default();
+            let a = b.fresh();
+            let c = b.fresh();
+            let _ = super::emit_gf_mul(&mut b, &a, &c);
+            b.gate_counts().direct_and
+        };
+        for pt in [id, generator, random_point(), random_point()] {
+            let expected = ref_point_add(&pt, &pt);
+            let mut bld = CircuitAdapter::default();
+            let c_pt = CurvePoint { x: bld.fresh(), s: bld.fresh(), z: bld.fresh(), t: bld.fresh() };
+            let c_dbl = super::emit_point_double(&mut bld, &c_pt);
+            let stats = bld.gate_counts();
+            assert_eq!(
+                stats.direct_and,
+                3 * single_mul_and,
+                "point double must use 3 GF(2^233) muls"
+            );
+            let mut witness = Vec::<bool>::with_capacity(233 * 4);
+            witness.extend(gfref_to_bits(&pt.x));
+            witness.extend(gfref_to_bits(&pt.s));
+            witness.extend(gfref_to_bits(&pt.z));
+            witness.extend(gfref_to_bits(&pt.t));
+            let wires = bld.eval_gates(&witness);
+            let got = InnerPointRef {
+                x: bits_to_gfref(&c_dbl.x.map(|w| wires[w])),
+                s: bits_to_gfref(&c_dbl.s.map(|w| wires[w])),
+                z: bits_to_gfref(&c_dbl.z.map(|w| wires[w])),
+                t: bits_to_gfref(&c_dbl.t.map(|w| wires[w])),
+            };
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]

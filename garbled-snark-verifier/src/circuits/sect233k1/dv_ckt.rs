@@ -268,14 +268,13 @@ fn get_fs_challenge<T: CircuitTrait>(
     };
 
     let compile_time_hash = {
-        let srs_bytes = u8_arr_to_labels_le(bld, &srs_bytes);
-        let srs_hash = blake3_ckt::hash(bld, srs_bytes);
-        let circuit_info_bytes = u8_arr_to_labels_le(bld, &circuit_info_bytes);
-        let circuit_info_hash = blake3_ckt::hash(bld, circuit_info_bytes);
-        let mut compile_time_bytes: Vec<[usize; 8]> = Vec::new();
-        compile_time_bytes.extend_from_slice(&srs_hash);
-        compile_time_bytes.extend_from_slice(&circuit_info_hash);
-        blake3_ckt::hash(bld, compile_time_bytes)
+        let srs_hash = blake3::hash(&srs_bytes);
+        let circuit_info_hash = blake3::hash(&circuit_info_bytes);
+        let mut compile_time_bytes = [0u8; 64];
+        compile_time_bytes[..32].copy_from_slice(srs_hash.as_bytes());
+        compile_time_bytes[32..].copy_from_slice(circuit_info_hash.as_bytes());
+        let ct_digest = blake3::hash(&compile_time_bytes);
+        u8_arr_to_labels_le(bld, ct_digest.as_bytes())
     };
 
     let runtime_hash = {

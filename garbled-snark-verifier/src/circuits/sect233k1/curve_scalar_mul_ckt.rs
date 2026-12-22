@@ -1039,6 +1039,28 @@ mod precompute_table {
         table: &[CurvePoint],
         indices: Vec<usize>,
     ) -> CurvePoint {
+        fn mux_bit<T: CircuitTrait>(
+            bld: &mut T,
+            s: usize,
+            other: usize,
+            sel: usize,
+        ) -> usize {
+            let zero = bld.zero();
+            let one = bld.one();
+            if s == other {
+                return s;
+            }
+            if s == zero && other == one {
+                return sel;
+            }
+            if s == one && other == zero {
+                return bld.xor_wire(sel, one);
+            }
+            let d = bld.xor_wire(s, other);
+            let xd = bld.and_wire(sel, d);
+            bld.xor_wire(xd, s)
+        }
+
         fn mux<T: CircuitTrait>(
             bld: &mut T,
             s: &CurvePoint,
@@ -1048,24 +1070,10 @@ mod precompute_table {
             let mut r = CurvePoint::identity(bld);
 
             for i in 0..GF_LEN {
-                let d = bld.xor_wire(s.x[i], other.x[i]);
-                let xd = bld.and_wire(sel.x[i], d);
-                r.x[i] = bld.xor_wire(xd, s.x[i]);
-            }
-            for i in 0..GF_LEN {
-                let d = bld.xor_wire(s.s[i], other.s[i]);
-                let xd = bld.and_wire(sel.s[i], d);
-                r.s[i] = bld.xor_wire(xd, s.s[i]);
-            }
-            for i in 0..GF_LEN {
-                let d = bld.xor_wire(s.z[i], other.z[i]);
-                let xd = bld.and_wire(sel.z[i], d);
-                r.z[i] = bld.xor_wire(xd, s.z[i]);
-            }
-            for i in 0..GF_LEN {
-                let d = bld.xor_wire(s.t[i], other.t[i]);
-                let xd = bld.and_wire(sel.t[i], d);
-                r.t[i] = bld.xor_wire(xd, s.t[i]);
+                r.x[i] = mux_bit(bld, s.x[i], other.x[i], sel.x[i]);
+                r.s[i] = mux_bit(bld, s.s[i], other.s[i], sel.s[i]);
+                r.z[i] = mux_bit(bld, s.z[i], other.z[i], sel.z[i]);
+                r.t[i] = mux_bit(bld, s.t[i], other.t[i], sel.t[i]);
             }
             r
         }
@@ -1488,7 +1496,7 @@ pub(crate) mod point_scalar_mul {
 
 pub(crate) mod hinted_double_scalar_mul {
     use crate::circuits::sect233k1::builder::{CircuitTrait, Template};
-    use crate::circuits::sect233k1::curve_ckt::CurvePoint;
+    use crate::circuits::sect233k1::curve_ckt::{CurvePoint, emit_point_double};
     use crate::circuits::sect233k1::curve_scalar_mul_ckt::precompute_table::emit_lookup;
     use crate::circuits::sect233k1::fr_ckt::Fr;
 
@@ -1504,13 +1512,14 @@ pub(crate) mod hinted_double_scalar_mul {
         k3: &Fr,
         p3: &CurvePoint,
     ) -> CurvePoint {
-        // precompute table for 3 points
+        // precompute table for 3 points (4 point adds instead of 5)
         let table = emit_precompute_hinted_table(bld, p1, p2, p3);
 
-        let mut r = CurvePoint::identity(bld);
-        for i in (0..HINTED_DOUBLE_SCALAR_BITS_LENGTH).rev() {
-            r = Template::emit_point_add_custom(bld, &r, &r); // r = r * 2
-            // get the msb i-th bit of k1, k2, k3
+        // Initialize from the MSB directly to skip 2*id and id + t_msb.
+        let top = HINTED_DOUBLE_SCALAR_BITS_LENGTH - 1;
+        let mut r = emit_lookup(bld, &table, vec![k1[top], k2[top], k3[top]]);
+        for i in (0..top).rev() {
+            r = emit_point_double(bld, &r); // 3 GF(2^233) muls instead of 7
             let lidx = vec![k1[i], k2[i], k3[i]];
             let t_i = emit_lookup(bld, &table, lidx);
             r = Template::emit_point_add_custom(bld, &r, &t_i);
@@ -1518,56 +1527,19 @@ pub(crate) mod hinted_double_scalar_mul {
         r
     }
 
-    // generate precompute table for hinted double scalar multiplication
+    // generate precompute table for hinted double scalar multiplication (4 point adds)
     pub(crate) fn emit_precompute_hinted_table<T: CircuitTrait>(
         bld: &mut T,
         p0: &CurvePoint,
         p1: &CurvePoint,
         p2: &CurvePoint,
     ) -> Vec<CurvePoint> {
-        let bs = [
-            [0, 0, 0],
-            [1, 0, 0],
-            [0, 1, 0],
-            [1, 1, 0],
-            [0, 0, 1],
-            [1, 0, 1],
-            [0, 1, 1],
-            [1, 1, 1],
-        ];
-
-        let table_size = bs.len();
         let iden = CurvePoint::identity(bld);
-
-        let mut table = Vec::with_capacity(table_size);
-        table.push(iden);
-
-        for i in 1..table_size {
-            let temp_point = add_2_points_with_selects(bld, bs[i][0], p0, bs[i][1], p1);
-            let sel_temp = usize::from((bs[i][0] != 0) || (bs[i][1] != 0));
-            let res_point = add_2_points_with_selects(bld, sel_temp, &temp_point, bs[i][2], &p2);
-            table.push(res_point);
-        }
-        table
-    }
-
-    fn add_2_points_with_selects<T: CircuitTrait>(
-        bld: &mut T,
-        select0: usize,
-        p0: &CurvePoint,
-        select1: usize,
-        p1: &CurvePoint,
-    ) -> CurvePoint {
-        if select0 == 0 && select1 == 0 {
-            return CurvePoint::identity(bld);
-        }
-        if select0 == 0 {
-            return p1.clone();
-        }
-        if select1 == 0 {
-            return p0.clone();
-        }
-        Template::emit_point_add_custom(bld, p0, p1)
+        let p01 = Template::emit_point_add_custom(bld, p0, p1);
+        let p02 = Template::emit_point_add_custom(bld, p0, p2);
+        let p12 = Template::emit_point_add_custom(bld, p1, p2);
+        let p012 = Template::emit_point_add_custom(bld, &p01, p2);
+        vec![iden, p0.clone(), p1.clone(), p01, p2.clone(), p02, p12, p012]
     }
 
     #[cfg(test)]
