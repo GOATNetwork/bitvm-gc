@@ -44,31 +44,97 @@ fn get_iv<T: CircuitTrait>(bld: &mut T) -> [U32; 8] {
 
 const MSG_PERMUTATION: [u8; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
+/// Constant-folding XOR for local BLAKE3 gate emission (avoids dead gates on `CircuitAdapter`).
+#[inline]
+fn xor_const<T: CircuitTrait>(bld: &mut T, a: usize, b: usize) -> usize {
+    let zero = bld.zero();
+    if a == zero {
+        return b;
+    }
+    if b == zero {
+        return a;
+    }
+    if a == b {
+        return zero;
+    }
+    bld.xor_wire(a, b)
+}
+
+/// Constant-folding AND for local BLAKE3 gate emission.
+#[inline]
+fn and_const<T: CircuitTrait>(bld: &mut T, a: usize, b: usize) -> usize {
+    let zero = bld.zero();
+    let one = bld.one();
+    if a == zero || b == zero {
+        return zero;
+    }
+    if a == one {
+        return b;
+    }
+    if b == one || a == b {
+        return a;
+    }
+    bld.and_wire(a, b)
+}
+
+/// 1-AND full adder under Free-XOR: `maj(a, b, c) = c ⊕ ((a ⊕ c) ∧ (b ⊕ c))`.
+#[inline]
+fn fa_1and<T: CircuitTrait>(bld: &mut T, a: usize, b: usize, c: usize) -> (usize, usize) {
+    let zero = bld.zero();
+    if c == zero {
+        return (xor_const(bld, a, b), and_const(bld, a, b));
+    }
+    let ac = xor_const(bld, a, c);
+    let s = xor_const(bld, ac, b);
+    let bc = xor_const(bld, b, c);
+    let t = and_const(bld, ac, bc);
+    let co = xor_const(bld, c, t);
+    (s, co)
+}
+
+/// `a + b mod 2^32` using 1 AND per bit below the top (carry out of bit 31 dropped).
 fn wrapping_add_u32<T: CircuitTrait>(bld: &mut T, a: U32, b: U32) -> U32 {
     let mut result = [0; 32];
     let mut carry = bld.zero();
 
     for i in 0..32 {
-        let ai = a[i];
-        let bi = b[i];
-        let p = bld.xor_wire(ai, bi);
-        let g = bld.and_wire(ai, bi);
-        result[i] = bld.xor_wire(p, carry);
-        let t0 = bld.and_wire(p, carry);
-        carry = bld.xor_wire(g, t0);
+        if i < 31 {
+            let (s, co) = fa_1and(bld, a[i], b[i], carry);
+            result[i] = s;
+            carry = co;
+        } else {
+            let p = xor_const(bld, a[i], b[i]);
+            result[i] = xor_const(bld, p, carry);
+        }
     }
 
     result
 }
 
+/// `a + b + c mod 2^32` using a 3-input carry-save adder (61 ANDs vs 62).
+fn wrapping_add3_u32<T: CircuitTrait>(bld: &mut T, a: U32, b: U32, c: U32) -> U32 {
+    let zero = bld.zero();
+    let mut s = [zero; 32];
+    let mut co = [zero; 32];
+    for i in 0..32 {
+        if i < 31 {
+            let (si, ci) = fa_1and(bld, a[i], b[i], c[i]);
+            s[i] = si;
+            co[i + 1] = ci;
+        } else {
+            let ab = xor_const(bld, a[i], b[i]);
+            s[i] = xor_const(bld, ab, c[i]);
+        }
+    }
+    wrapping_add_u32(bld, s, co)
+}
+
 fn xor_u32<T: CircuitTrait>(bld: &mut T, a: U32, b: U32) -> U32 {
-    let c: Vec<usize> = (0..32).map(|i| bld.xor_wire(a[i], b[i])).collect();
-    c.try_into().unwrap()
+    core::array::from_fn(|i| xor_const(bld, a[i], b[i]))
 }
 
 fn and_u32<T: CircuitTrait>(bld: &mut T, a: U32, b: U32) -> U32 {
-    let c: Vec<usize> = (0..32).map(|i| bld.and_wire(a[i], b[i])).collect();
-    c.try_into().unwrap()
+    core::array::from_fn(|i| and_const(bld, a[i], b[i]))
 }
 
 fn or_u32<T: CircuitTrait>(bld: &mut T, x: U32, y: U32) -> U32 {
@@ -103,14 +169,12 @@ fn g<T: CircuitTrait>(
     mx: U32,
     my: U32,
 ) {
-    let tmp0 = wrapping_add_u32(bld, state[a], state[b]);
-    state[a] = wrapping_add_u32(bld, tmp0, mx);
+    state[a] = wrapping_add3_u32(bld, state[a], state[b], mx);
     state[d] = rotate_right_u32(xor_u32(bld, state[d], state[a]), 16);
     state[c] = wrapping_add_u32(bld, state[c], state[d]);
     state[b] = rotate_right_u32(xor_u32(bld, state[b], state[c]), 12);
 
-    let tmp0 = wrapping_add_u32(bld, state[a], state[b]);
-    state[a] = wrapping_add_u32(bld, tmp0, my);
+    state[a] = wrapping_add3_u32(bld, state[a], state[b], my);
     state[d] = rotate_right_u32(xor_u32(bld, state[d], state[a]), 8);
     state[c] = wrapping_add_u32(bld, state[c], state[d]);
     state[b] = rotate_right_u32(xor_u32(bld, state[b], state[c]), 7);

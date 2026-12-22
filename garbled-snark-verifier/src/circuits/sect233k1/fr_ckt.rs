@@ -7,7 +7,7 @@ pub(crate) const FR_LEN: usize = 232;
 pub type Fr = [usize; FR_LEN];
 
 const REDUCTION_SPLIT: usize = 231; // 2^231 limb boundary
-const THRESH: usize = 32;
+const THRESH: usize = 16;
 
 #[cfg(test)]
 const MOD_HEX: &str = "8000000000000000000000000000069d5bb915bcd46efb1ad5f173abdf"; // n
@@ -20,77 +20,81 @@ fn not<T: CircuitTrait>(b: &mut T, x: usize) -> usize {
     b.xor_wire(x, one_gate)
 }
 
-// ───────── unsigned ADD  (variable length, ripple-carry) ─────────
+// ───────── unsigned ADD  (variable length, ripple-carry, 1 AND/bit) ─────────
 pub(crate) fn add_unsigned<T: CircuitTrait>(b: &mut T, a: &[usize], c: &[usize]) -> Vec<usize> {
     let n = a.len().max(c.len());
-    let mut out = vec![b.zero(); n];
-    let mut carry = b.zero();
+    let zero = b.zero();
+    let mut out = Vec::with_capacity(n + 1);
+    let mut carry = zero;
 
-    for (i, out_i) in out.iter_mut().enumerate().take(n) {
-        let ai = *a.get(i).unwrap_or(&b.zero());
-        let ci = *c.get(i).unwrap_or(&b.zero());
+    for i in 0..n {
+        let ai = *a.get(i).unwrap_or(&zero);
+        let ci = *c.get(i).unwrap_or(&zero);
         let (s, co) = full_add(b, ai, ci, carry);
-        *out_i = s;
+        out.push(s);
         carry = co;
     }
     out.push(carry); // keep final carry (matches reference)
     out
 }
 
-// ───────── unsigned SUB  (assumes a ≥ b, but lengths may differ) ─────────
-pub(crate) fn sub_unsigned<T: CircuitTrait>(b: &mut T, a: &[usize], c: &[usize]) -> Vec<usize> {
-    let n = a.len(); // a is the minuend, guaranteed ≥ b
-    let mut out = vec![b.zero(); n];
-    let mut borrow = b.zero();
+// ───────── unsigned SUB with borrow out (1 AND/bit, 0 ORs) ─────────
+// borrow_out = maj(!a, c, borrow) = borrow ^ ((!a ^ borrow) & (c ^ borrow))
+fn sub_with_borrow<T: CircuitTrait>(b: &mut T, a: &[usize], c: &[usize]) -> (Vec<usize>, usize) {
+    let n = a.len().max(c.len());
+    let zero = b.zero();
+    let one = b.one();
+    let mut out = Vec::with_capacity(n);
+    let mut borrow = zero;
 
     for i in 0..n {
-        let ai = a[i];
-        let ci = *c.get(i).unwrap_or(&b.zero()); // treat missing bits as 0
-        let tmp = b.xor_wire(ai, ci);
-        let diff = b.xor_wire(tmp, borrow);
-
-        /* borrow_out = (~a & b) | ((~a | b) & borrow) */
-        let m0 = not(b, ai);
-        let t1 = b.and_wire(m0, ci);
-        let m1 = b.or_wire(m0, ci);
-        let t2 = b.and_wire(m1, borrow);
-        borrow = b.or_wire(t1, t2);
-
-        out[i] = diff;
+        let ai = *a.get(i).unwrap_or(&zero);
+        let ci = *c.get(i).unwrap_or(&zero);
+        let ac = b.xor_wire(ai, ci);
+        let diff = b.xor_wire(ac, borrow);
+        out.push(diff);
+        borrow = if borrow == zero {
+            let na = b.xor_wire(ai, one);
+            b.and_wire(na, ci)
+        } else {
+            let ab = b.xor_wire(ai, borrow);
+            let nab = b.xor_wire(ab, one);
+            let cb = b.xor_wire(ci, borrow);
+            let t = b.and_wire(nab, cb);
+            b.xor_wire(borrow, t)
+        };
     }
-    /* we know borrow == 0 because a ≥ b */
+    (out, borrow)
+}
+
+// ───────── unsigned SUB  (assumes a ≥ b, but lengths may differ, 1 AND/bit) ─────────
+pub(crate) fn sub_unsigned<T: CircuitTrait>(b: &mut T, a: &[usize], c: &[usize]) -> Vec<usize> {
+    let n = a.len(); // a is the minuend, guaranteed ≥ b
+    let (mut out, _) = sub_with_borrow(b, a, c);
+    out.truncate(n);
     out
 }
 
+/// 1-AND full adder under Free-XOR: `maj(a, b, cin) = cin ⊕ ((a ⊕ cin) ∧ (b ⊕ cin))`.
 fn full_add<T: CircuitTrait>(b: &mut T, a: usize, b_: usize, cin: usize) -> (usize, usize) {
-    let p = b.xor_wire(a, b_); // propagate
-    let g = b.and_wire(a, b_); // generate
-    let sum = b.xor_wire(p, cin);
-    let t0 = b.and_wire(p, cin);
-    let carry = b.xor_wire(g, t0);
+    let zero = b.zero();
+    if cin == zero {
+        let sum = b.xor_wire(a, b_);
+        let carry = b.and_wire(a, b_);
+        return (sum, carry);
+    }
+    let ac = b.xor_wire(a, cin);
+    let sum = b.xor_wire(ac, b_);
+    let bc = b.xor_wire(b_, cin);
+    let t = b.and_wire(ac, bc);
+    let carry = b.xor_wire(cin, t);
     (sum, carry)
 }
 
-// ───────────────────  a ≥ b   (one wire, MSB first)  ─────────────────────
-//  Gate cost: 4·W XOR + 3·W AND
+// ───────────────────  a ≥ b   (one wire, 1 AND/bit, 0 ORs)  ─────────────────────
 pub(crate) fn ge_unsigned<T: CircuitTrait>(b: &mut T, a: &[usize], c: &[usize]) -> usize {
-    let w = a.len();
-    let mut gt = b.zero();
-    let mut eq = b.one();
-    for i in (0..w).rev() {
-        let ai = a[i];
-        let bi = c[i];
-        let m0 = not(b, bi);
-        let ai_gt_bi = b.and_wire(ai, m0);
-        //let _m1 = not(b, ai);
-        //let ai_lt_bi = b.and_wire(m1, bi);
-        let m2 = b.and_wire(eq, ai_gt_bi);
-        gt = b.or_wire(gt, m2);
-        let m3 = b.xor_wire(ai, bi);
-        let m4 = not(b, m3);
-        eq = b.and_wire(eq, m4); // keep eq flag
-    }
-    b.or_wire(gt, eq) // ge = gt ∨ eq
+    let (_, borrow) = sub_with_borrow(b, a, c);
+    not(b, borrow)
 }
 
 /// shift-left by `k` bits  (prepend `k` zeros, keep length = v.len()+k)
@@ -108,13 +112,7 @@ pub(crate) fn emit_shl_bits<T: CircuitTrait>(b: &mut T, v: &[usize], k: usize) -
 }
 
 fn csa<T: CircuitTrait>(b: &mut T, x: usize, y: usize, z: usize) -> (usize, usize) {
-    let tmp = b.xor_wire(x, y);
-    let sum = b.xor_wire(tmp, z);
-    let t = b.xor_wire(x, y); // p = x⊕y
-    let t0 = b.and_wire(x, y);
-    let t1 = b.and_wire(t, z);
-    let carry = b.xor_wire(t0, t1); // g ⊕ (p&z)
-    (sum, carry) // carry is already shifted ↑1
+    full_add(b, x, y, z) // 1-AND full adder, carry shifted ↑1
 }
 
 pub(crate) fn mul_school<T: CircuitTrait>(bld: &mut T, a: &Bits, b: &Bits) -> Bits {
@@ -364,31 +362,22 @@ pub(crate) fn emit_reduce_pseudo_mersenne<T: CircuitTrait>(
     let p1_unreduced = emit_mul_const_c_csa(b, &t1);
     let p1_reduced = emit_reduce_pseudo_mersenne(b, &p1_unreduced); // recurse
 
-    /* decide if t0 ≥ p1_reduced  */
+    /* r1 = t0 - p1; if borrow (t0 < p1), add n mod 2^len -> t0 - p1 + n */
     let len = t0.len().max(p1_reduced.len());
-    let t0_pad = pad_to(b, t0.clone(), len);
-    let p1_pad = pad_to(b, p1_reduced.clone(), len);
-    let ge_t0_p1 = ge_unsigned(b, &t0_pad, &p1_pad); // 1 when t0 ≥ p1
-
-    /* branch 1:   r₁ = t0 − p1_reduced                */
-    let r1 = sub_unsigned(b, &t0_pad, &p1_pad);
-
-    /* branch 2:   r₂ = t0 − p1 + n  =  n − (p1 − t0)  */
-    let diff = sub_unsigned(b, &p1_pad, &t0_pad); // p1 − t0 (positive)
+    let t0_pad = pad_to(b, t0, len);
+    let p1_pad = pad_to(b, p1_reduced, len);
     let n_bits = const_mod_n(b);
-    let n_pad = pad_to(b, n_bits.clone(), diff.len());
-    let r2 = sub_unsigned(b, &n_pad, &diff); // n − diff
+    let n_pad = pad_to(b, n_bits.clone(), len);
+    let (r1, borrow) = sub_with_borrow(b, &t0_pad, &p1_pad);
+    let r2 = add_unsigned(b, &r1, &n_pad);
+    let mut r = mux_vec(b, borrow, &r2[..len], &r1);
 
-    /* first selection */
-    let mut r = mux_vec(b, ge_t0_p1, &r1, &r2);
-
-    /* final guard: if r ≥ n, subtract once more        */
+    /* final guard: if r ≥ n, subtract once more */
     let len2 = r.len().max(n_bits.len());
     r = pad_to(b, r, len2);
-    let n2 = pad_to(b, n_bits.clone(), len2);
-    let ge_r_n = ge_unsigned(b, &r, &n2);
-    let r_sub = sub_unsigned(b, &r, &n2);
-    r = mux_vec(b, ge_r_n, &r_sub, &r);
+    let n2 = pad_to(b, n_bits, len2);
+    let (r_sub, borrow2) = sub_with_borrow(b, &r, &n2);
+    r = mux_vec(b, borrow2, &r, &r_sub);
 
     r
 }
@@ -404,49 +393,20 @@ pub(crate) fn emit_fr_mul<T: CircuitTrait>(bld: &mut T, a: &Fr, b: &Fr) -> Fr {
 
 // fr add
 pub(crate) fn emit_fr_add<T: CircuitTrait>(bld: &mut T, a: &Fr, b: &Fr) -> Fr {
-    let one = bld.one();
-    let sum = add_unsigned(bld, a, b); // a+b
+    let sum = add_unsigned(bld, a, b); // a+b (FR_LEN + 1 bits)
     let mut modul = const_mod_n(bld);
     modul.push(bld.zero());
-    assert_eq!(sum.len(), modul.len());
-    let reduced_sum = sub_unsigned(bld, &sum, &modul); // a+b-n
-    let ge = ge_unsigned(bld, &sum, &modul); // a+b>=n
-    let nge = bld.xor_wire(ge, one);
-    let masked_reduced_sum: Vec<usize> = reduced_sum.iter().map(|r| bld.and_wire(*r, ge)).collect(); // (a+b-n)*ge
-    let masked_sum: Vec<usize> = sum.iter().map(|r| bld.and_wire(*r, nge)).collect(); // (a+b)*ge'
-    assert_eq!(masked_reduced_sum.len(), masked_sum.len());
-    let res: Vec<usize> =
-        masked_reduced_sum.iter().zip(masked_sum).map(|(x0, x1)| bld.xor_wire(*x0, x1)).collect(); // (a+b)*ge' ^ (a+b-n)*ge
-    let res: [usize; FR_LEN] = res[0..FR_LEN].try_into().unwrap();
-    res
+    let (reduced, borrow) = sub_with_borrow(bld, &sum, &modul); // borrow = (sum < n)
+    let res = mux_vec(bld, borrow, &sum[..FR_LEN], &reduced[..FR_LEN]);
+    res.try_into().unwrap()
 }
 
 pub(crate) fn emit_fr_sub<T: CircuitTrait>(bld: &mut T, a: &Fr, b: &Fr) -> Fr {
-    let one = bld.one();
-
-    let ge = ge_unsigned(bld, a, b);
-    let mut a_minus_b = sub_unsigned(bld, a, b); // a >= b
+    let (diff, borrow) = sub_with_borrow(bld, a, b); // borrow = (a < b)
     let modul = const_mod_n(bld);
-    assert_eq!(a_minus_b.len(), modul.len());
-    let a_plus_r = add_unsigned(bld, a, &modul);
-    let a_plus_r_minus_b = sub_unsigned(bld, &a_plus_r, b); // a < b
-    a_minus_b.push(bld.zero());
-    assert_eq!(a_plus_r_minus_b.len(), a_minus_b.len());
-
-    let nge = bld.xor_wire(ge, one);
-
-    let masked_a_minus_b: Vec<usize> = a_minus_b.iter().map(|r| bld.and_wire(*r, ge)).collect();
-    let masked_a_plus_r_minus_b: Vec<usize> =
-        a_plus_r_minus_b.iter().map(|r| bld.and_wire(*r, nge)).collect();
-
-    assert_eq!(masked_a_minus_b.len(), masked_a_plus_r_minus_b.len());
-    let res: Vec<usize> = masked_a_minus_b
-        .iter()
-        .zip(masked_a_plus_r_minus_b)
-        .map(|(x0, x1)| bld.xor_wire(*x0, x1))
-        .collect();
-    let res: Fr = res[0..FR_LEN].try_into().unwrap();
-    res
+    let diff_plus_n = add_unsigned(bld, &diff, &modul); // mod 2^FR_LEN = a - b + n when a < b
+    let res = mux_vec(bld, borrow, &diff_plus_n[..FR_LEN], &diff[..FR_LEN]);
+    res.try_into().unwrap()
 }
 
 pub(crate) fn emit_neg_fr_with_selector<T: CircuitTrait>(bld: &mut T, a: &Fr, neg: usize) -> Fr {
